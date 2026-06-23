@@ -19,7 +19,6 @@ def add_commit_push(inputFiles, num):
 
 def get_files():
     try:
-        subprocess.run(['git', 'config', '--global', 'core.quotepath', 'false'])
         subprocess.run(['git', 'config', 'core.quotepath', 'false'])
         # 使用git命令获取未跟踪文件列表
         result = subprocess.run(['git', 'ls-files', '--others', '--exclude-standard'], capture_output=True, text=True)
