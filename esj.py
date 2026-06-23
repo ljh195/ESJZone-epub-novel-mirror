@@ -47,7 +47,7 @@ class ImgThreadSafeDict(object):
                 self.imgContentTypeDict[imgFileName] = imgContentType
                 self.imgFilePathDict[imgFileName] = f"{imgFileName}"
                 self.imgOriginalUrlDict[imgFileName] = imgUrl
-            return f"<img src='{imgFileName}'/><br>"
+            return f"<img src='{html.escape(imgFileName)}'/><br>"
 
 
 class novelCharacterListNode(object):
@@ -103,7 +103,7 @@ class novelCharacterListNode(object):
                 self.txtValue = self.title + "\n"
                 self.epubValue.title = self.title
                 self.epubValue.file_name = f"volume_{self.value}.html"
-                self.epubValue.content = f"<html><head></head><body><h1>{self.title}</h1></body></html>"
+                self.epubValue.content = f"<html><head></head><body><h1>{html.escape(self.title)}</h1></body></html>"
                 self.epubValue.uid = "volume" + str(self.value)
         self.isDone = True
 
@@ -482,7 +482,7 @@ def downloadOneBook(url):
         if coverDataTypeName is not None:
             epubCreateBook.set_cover("cover" + coverDataTypeName, coverData.getvalue())
             coverHtml = epub.EpubHtml(uid="coverHtml", title="封面", file_name="cover.html", lang="zh")
-            coverHtml.content = f"<img src='cover{coverDataTypeName}'/>"
+            coverHtml.content = f"<img src='cover{html.escape(coverDataTypeName)}'/>"
             epubCreateBook.add_item(coverHtml)
             epubCreateBook.toc.append(coverHtml)
             epubCreateBook.spine.append(coverHtml)
@@ -588,10 +588,12 @@ def listAnalysisToc(inputList: list[novelCharacterListNode], maxDepth: int):
 def urlHandler(url):
     if url is None:
         return ""
-    if not urlparse(url).scheme:
+    parsed = urlparse(url)
+    if not parsed.scheme:
         return urljoin(base_url, url)
-    else:
-        return url
+    if parsed.scheme not in ("http", "https"):
+        return ""
+    return url
 
 
 headers_img = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:123.0) Gecko/20100101 Firefox/123.0",

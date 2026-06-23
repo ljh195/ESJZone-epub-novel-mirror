@@ -1,14 +1,27 @@
 #!/usr/bin/env python
 #coding=utf-8
 
-import requests
-import lxml.html
+import os
 import re
 import time
 
+import lxml.html
+import requests
+
+
+def _load_cookie():
+    cookie_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'esj.txt')
+    try:
+        with open(cookie_path, 'r', encoding='utf-8') as f:
+            return f.readline().strip()
+    except FileNotFoundError:
+        raise RuntimeError(
+            "Cookie file not found. Create esj.txt in the project root with your "
+            "ews_key and ews_token cookie string on the first line."
+        )
 
 myheader = {
-    'Cookie' : 'ews_key=fea5d2421eFVD7GFbcoC9fJjhOzCkGmIAGju9-qMEW3JqTNWiJI0PYxL6FOBH7ugDtfIdKEA; ews_token=89c0fa572c6rIRGVmdobSvhS2_egY_gGaFhLAFn2K7TXmGcKpcSQuLDKC6srEWEMwl180CRmuuARYDQgFvaCnyRpjzBJk2p9vBHQkx;',
+    'Cookie' : _load_cookie(),
 }
 
 symbol_list = {
