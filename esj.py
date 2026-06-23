@@ -1,14 +1,19 @@
 # coding=utf-8
-import bs4, hashlib, html, opencc, re, requests, sys, threading, uuid, retrying, os, gc, psutil
+import bs4, html, opencc, re, requests, sys, threading, uuid, os, gc, psutil
 from datetime import datetime
 from io import BytesIO
-from os import path, mkdir
+from os import path
 from time import sleep
-from urllib.parse import urljoin, urlparse
+
 from bs4 import BeautifulSoup, Tag, MarkupResemblesLocatorWarning
 from ebooklib import epub
-from requests import HTTPError
 import warnings
+
+from utils import (
+    is_blank, sanitize_filename, ensure_dirs, validate_url_consistency,
+    url_handler, content_or_placeholder, calculate_sha256_hash,
+    fetch_with_error_handling,
+)
 
 # 记得更改参数 t2s是繁体转简体 s2t是简体转繁体
 converter = opencc.OpenCC('t2s.json')
@@ -40,7 +45,7 @@ class ImgThreadSafeDict(object):
         with self.lock:
             imgByte, imgType, imgHash, imgContentType = getImgData(imgUrl)
             if imgType is None:
-                return f"<p>下载失败：{html.escape(urlHandler(imgUrl))}</p>"
+                return f"<p>下载失败：{html.escape(url_handler(imgUrl, base_url))}</p>"
             imgFileName = f"Image_{imgHash}{imgType}"
             if imgFileName not in self.imgFilePathDict:
                 self.imgByteDict[imgFileName] = imgByte
@@ -77,14 +82,14 @@ class novelCharacterListNode(object):
                 return
             self.threadNum = threadNumValue
             if self.isChapter:
-                characterSoup = getSoupData(urlHandler(self.url))
+                characterSoup = getSoupData(url_handler(self.url, base_url))
                 characterSoupDiv = characterSoup.find("div", {"class": "forum-content mt-3"})
                 if characterSoupDiv is None or self.url is None or len(self.url) == 0:
-                    self.txtValue = self.title + "章节下载失败" + "\n" + urlHandler(self.url) + "\n"
+                    self.txtValue = self.title + "章节下载失败" + "\n" + url_handler(self.url, base_url) + "\n"
                     self.epubValue.title = self.title
                     self.epubValue.content = \
                         f"<html><head></head><body><h1>{html.escape(self.title)}</h1>" \
-                        f"<p>章节下载失败</p><p>{html.escape(urlHandler(self.url))}</p></body></html>"
+                        f"<p>章节下载失败</p><p>{html.escape(url_handler(self.url, base_url))}</p></body></html>"
                     self.epubValue.file_name = f"error_novel_{self.value}.html"
                     self.epubValue.uid = "error_novel" + str(self.value)
                     return
@@ -92,8 +97,7 @@ class novelCharacterListNode(object):
                     self.content = "<p>本章节需要密码，已跳过</p>"
                 else:
                     self.content = htmlSimplified(characterSoup, characterSoupDiv.contents, imgDict)
-                if len(re.sub('\\s', '', self.content)) == 0:
-                    self.content = "<p>【空】</p>"
+                self.content = content_or_placeholder(self.content)
                 self.txtValue = self.title + "\n" + imgTagConvert(self.content, imgDict)
                 self.epubValue.set_content(self.content)
                 self.epubValue.title = self.title
@@ -167,41 +171,15 @@ class ThreadDownload(threading.Thread):
 
 
 def getSoupData(url):
-    r = DefaultResponse()
     soup = BeautifulSoup("", 'html.parser')
-    try:
-        r = retryGet(urlHandler(url), headers, (10, 25))
-        r.raise_for_status()
+    r, error_msg = fetch_with_error_handling(
+        url_handler(url, base_url), headers, (10, 25), context="(最好使用TUN模式)"
+    )
+    if error_msg is None and r.status_code == 200:
         soup = BeautifulSoup(r.content, 'html.parser')
-    except HTTPError as e:
-        print("*x*x*x*http错误" + str(e))
-    except Exception as e:
-        print("*x*x*x*网络问题，请检测VPN等环境(最好使用TUN模式)" + str(e))
-    finally:
-        r.close()
-        return soup
-    # if r.encoding != "utf-8":
-    #     text=r.text.encode(r.encoding).decode("utf-8")
-    #     soup = BeautifulSoup(text, 'html5lib')
-    #     r.close()
-    #     return soup
-    # else:
-    #     soup = BeautifulSoup(r.content, 'html.parser')
-    #     r.close()
-    #     return soup
+    r.close()
+    return soup
 
-
-class DefaultResponse:
-    def __init__(self):
-        self.status_code = None
-
-    def close(self):
-        return
-
-
-@retrying.retry(stop_max_attempt_number=3, wait_fixed=10 * 1000)
-def retryGet(u, h, t):
-    return requests.get(u, headers=h, timeout=t)
 
 
 def getImgData(url):
@@ -215,32 +193,20 @@ def getImgData(url):
         'image/tiff': '.tif',
         'image/webp': '.webp'
     }
-    r = DefaultResponse()
-    try:
-        r = retryGet(urlHandler(url), headers_img, (25, 30))
-        r.raise_for_status()
-    except HTTPError as e:
-        print("*x*x*x*http错误,img下载失败,url=" + url + "\n" + str(e))
-    except Exception as e:
-        print("*x*x*x*网络问题，请检测VPN等环境,url=" + url + "\n" + str(e))
-    finally:
-        if r.status_code == 200:
-            # 返回值 图片比特值 图片后缀 图片hash值 图片Content-Type
-            bytes_io = BytesIO(r.content)
-            fileName = extension_mapping.get(r.headers.get('Content-Type'), None)
-            resultHash = calculate_sha256_hash(BytesIO(r.content))
-            contentType = r.headers.get('Content-Type')
-            r.close()
-            return bytes_io, fileName, resultHash, contentType
-        else:
-            return None, None, None, None
+    r, error_msg = fetch_with_error_handling(
+        url_handler(url, base_url), headers_img, (25, 30), context=f",img下载失败,url={url}\n"
+    )
+    if r.status_code == 200:
+        bytes_io = BytesIO(r.content)
+        fileName = extension_mapping.get(r.headers.get('Content-Type'), None)
+        resultHash = calculate_sha256_hash(BytesIO(r.content))
+        contentType = r.headers.get('Content-Type')
+        r.close()
+        return bytes_io, fileName, resultHash, contentType
+    else:
+        r.close()
+        return None, None, None, None
 
-
-def calculate_sha256_hash(bytes_io_object):
-    bytes_io_object.seek(0)
-    sha256_hash = hashlib.sha256()
-    sha256_hash.update(bytes_io_object.read())
-    return sha256_hash.hexdigest()[:32]
 
 
 def htmlSimplified(soup: BeautifulSoup, inputChildren: list[bs4.element.PageElement], imgDict: ImgThreadSafeDict):
@@ -263,7 +229,7 @@ def htmlSimplified(soup: BeautifulSoup, inputChildren: list[bs4.element.PageElem
                     new_p_tag.string = f"[{href}]"
                     a.insert(0, new_p_tag)
                     a["isInsertedHrefValue"] = True
-                if len(re.sub('\\s', '', child.get_text())) == 0:
+                if is_blank(child.get_text()):
                     continue
                 text_content = child.get_text(separator='\n', strip=True)
                 filtered_text = '\n'.join(line for line in text_content.split('\n') if line.strip())
@@ -333,7 +299,7 @@ def contentsAnalysis(inputChildren: list[bs4.element.PageElement], novelCharacte
     while childContentsCount < len(inputChildren):
         child = inputChildren[childContentsCount]
         if isinstance(child, Tag):
-            if child.name == 'p' and len(re.sub('\\s', '', child.get_text())) == 0:
+            if child.name == 'p' and is_blank(child.get_text()):
                 childContentsCount += 1
                 continue
             node = novelCharacterListNode()
@@ -344,7 +310,7 @@ def contentsAnalysis(inputChildren: list[bs4.element.PageElement], novelCharacte
             if child.name == "details":
                 summary = child.find("summary")
                 node.title = converter.convert(summary.get_text()) if summary else ""
-                if node.title is None or len(re.sub('\\s', '', node.title)) == 0:
+                if node.title is None or is_blank(node.title):
                     node.title = "卷"
                 startNum = 1
                 if summary is None:
@@ -352,13 +318,13 @@ def contentsAnalysis(inputChildren: list[bs4.element.PageElement], novelCharacte
                 depth = max(depth,
                             contentsAnalysis(child.contents[startNum:], novelCharacterList, levelValue + 1, node.value))
                 node.isVolume = True
-            elif child.name == "p" and len(re.sub('\\s', '', child.get_text())) != 0:
+            elif child.name == "p" and not is_blank(child.get_text()):
                 node.title = converter.convert(child.get_text())
                 nextP = childContentsCount + 1
                 while nextP < len(inputChildren):
                     nextChild = inputChildren[nextP]
                     if isinstance(nextChild, Tag):
-                        if nextChild.name == "p" and len(re.sub('\\s', '', nextChild.get_text())) != 0:
+                        if nextChild.name == "p" and not is_blank(nextChild.get_text()):
                             break
                     nextP += 1
                 depth = max(depth, contentsAnalysis(inputChildren[childContentsCount + 1:nextP], novelCharacterList,
@@ -446,14 +412,9 @@ def downloadOneBook(url):
     bookName = converter.convert(soupContent.find("h2").text)
     bookAuthorTag = soupContent.find("ul", {"class": "list-unstyled mb-2 book-detail"})
     bookAuthor = converter.convert(bookAuthorTag.find("a").text) if bookAuthorTag and bookAuthorTag.find("a") else ""
-    # 替换文件名中不允许的字符
-    bookName = re.sub(r'[\\/:*?"<>|]', '', bookName)
-    bookAuthor = re.sub(r'[\\/:*?"<>|]', '', bookAuthor)
-    # 他妈的日本傻逼轻小说名过长会引起File name too long错误！
-    if len(bookName) > 48:
-        bookName = bookName[:47] + '…'
-    if len(bookAuthor) > 16:
-        bookAuthor = bookAuthor[:15] + '…'
+    # 替换文件名中不允许的字符并截断过长名称
+    bookName = sanitize_filename(bookName, 48)
+    bookAuthor = sanitize_filename(bookAuthor, 16)
     epubCreateBook.set_title(bookName)
     epubCreateBook.add_author(bookAuthor)
     bookChangeDate = ""
@@ -476,8 +437,8 @@ def downloadOneBook(url):
     print("-" + bookName + "开始下载\n")
     # 封面尝试获取
     if soupContent.find("div", {"class": "product-gallery text-center mb-3"}) is not None:
-        coverUrl = urlHandler(
-            soupContent.find("div", {"class": "product-gallery text-center mb-3"}).find("img").get("src"))
+        coverUrl = url_handler(
+            soupContent.find("div", {"class": "product-gallery text-center mb-3"}).find("img").get("src"), base_url)
         coverData, coverDataTypeName, _, coverDataType = getImgData(coverUrl)
         if coverDataTypeName is not None:
             epubCreateBook.set_cover("cover" + coverDataTypeName, coverData.getvalue())
@@ -492,8 +453,7 @@ def downloadOneBook(url):
         bookDescription.content = htmlSimplified(soupContent,
                                                  soupContent.find("div", {"class": "description"}).contents,
                                                  epubImgDict)
-        if len(re.sub('\\s', '', bookDescription.content)) == 0:
-            bookDescription.content = "<p>【空】</p>"
+        bookDescription.content = content_or_placeholder(bookDescription.content)
         epubCreateBook.add_item(bookDescription)
         epubCreateBook.toc.append(bookDescription)
         epubCreateBook.spine.append(bookDescription)
@@ -531,10 +491,7 @@ def downloadOneBook(url):
     epubCreateBook.add_item(epub.EpubNcx())
     epubCreateBook.add_item(epub.EpubNav())
 
-    if not path.exists("./epubBooks_esjzone"):
-        mkdir("./epubBooks_esjzone")
-    if not path.exists("./txtBooks_esjzone"):
-        mkdir("./txtBooks_esjzone")
+    ensure_dirs("./epubBooks_esjzone", "./txtBooks_esjzone")
     
     epub.write_epub(f"./epubBooks_esjzone/《{bookName}》{bookAuthor}.epub", epubCreateBook, {})
     with open(f"./txtBooks_esjzone/《{bookName}》{bookAuthor}.txt", "w", encoding="utf-8") as txtFile:
@@ -548,7 +505,7 @@ def listAnalysisToc(inputList: list[novelCharacterListNode], maxDepth: int):
     for inputNode in inputList:
         if inputNode.epubValue.content is None or len(inputNode.epubValue.content) == 0:
             print()
-        if len(re.sub('\\s', '', BeautifulSoup(inputNode.epubValue.content, 'html.parser').get_text())) == 0:
+        if is_blank(BeautifulSoup(inputNode.epubValue.content, 'html.parser').get_text()):
             print()
     for depth in range(maxDepth, -1, -1):
         for character in inputList:
@@ -586,12 +543,8 @@ def listAnalysisToc(inputList: list[novelCharacterListNode], maxDepth: int):
 # # 获取小说名
 # firefoxSeDriver.quit()
 def urlHandler(url):
-    if url is None:
-        return ""
-    if not urlparse(url).scheme:
-        return urljoin(base_url, url)
-    else:
-        return url
+    """Legacy wrapper — delegates to url_handler from utils."""
+    return url_handler(url, base_url)
 
 
 headers_img = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:123.0) Gecko/20100101 Firefox/123.0",
@@ -649,16 +602,15 @@ if __name__ == "__main__":
     with open("./esj.txt", "r", encoding="utf-8") as cookieFile:
         cookie = cookieFile.readline().strip()
         headers["Cookie"] = cookie
-    parseBaseURL = urlparse(base_url)
     if isDownloadAll:
-        paseBookListURL = urlparse(bookListURL)
-        if parseBaseURL.netloc != paseBookListURL.netloc or parseBaseURL.scheme != paseBookListURL.scheme:
-            print("请确保bookListURL、base_url的协议与域名一致")
+        error = validate_url_consistency(bookListURL, base_url, "bookListURL")
+        if error:
+            print(error)
             sys.exit(1)
     else:
-        paseBookURL = urlparse(bookURL)
-        if parseBaseURL.netloc != paseBookURL.netloc or parseBaseURL.scheme != paseBookURL.scheme:
-            print("请确保bookURL、base_url的协议与域名一致")
+        error = validate_url_consistency(bookURL, base_url, "bookURL")
+        if error:
+            print(error)
             sys.exit(1)
     response = requests.get(base_url, headers=headers, timeout=(10, 25), allow_redirects=False)
     if response.status_code == 301 or response.status_code == 302:
