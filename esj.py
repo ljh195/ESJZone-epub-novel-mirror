@@ -77,7 +77,11 @@ class novelCharacterListNode(object):
                 return
             self.threadNum = threadNumValue
             if self.isChapter:
-                characterSoup = getSoupData(urlHandler(self.url))
+                try:
+                    characterSoup = getSoupData(urlHandler(self.url))
+                except Exception as e:
+                    print(f"*x*x*x*章节网络请求失败: {self.title} url={urlHandler(self.url)} {e}")
+                    characterSoup = BeautifulSoup("", 'html.parser')
                 characterSoupDiv = characterSoup.find("div", {"class": "forum-content mt-3"})
                 if characterSoupDiv is None or self.url is None or len(self.url) == 0:
                     self.txtValue = self.title + "章节下载失败" + "\n" + urlHandler(self.url) + "\n"
@@ -168,18 +172,19 @@ class ThreadDownload(threading.Thread):
 
 def getSoupData(url):
     r = DefaultResponse()
-    soup = BeautifulSoup("", 'html.parser')
     try:
         r = retryGet(urlHandler(url), headers, (10, 25))
         r.raise_for_status()
         soup = BeautifulSoup(r.content, 'html.parser')
+        return soup
     except HTTPError as e:
-        print("*x*x*x*http错误" + str(e))
+        print(f"*x*x*x*http错误 url={urlHandler(url)} {e}")
+        raise
     except Exception as e:
-        print("*x*x*x*网络问题，请检测VPN等环境(最好使用TUN模式)" + str(e))
+        print(f"*x*x*x*网络问题，请检测VPN等环境(最好使用TUN模式) url={urlHandler(url)} {e}")
+        raise
     finally:
         r.close()
-        return soup
     # if r.encoding != "utf-8":
     #     text=r.text.encode(r.encoding).decode("utf-8")
     #     soup = BeautifulSoup(text, 'html5lib')
@@ -206,6 +211,7 @@ def retryGet(u, h, t):
 
 def getImgData(url):
     if url is None or len(url) == 0:
+        print(f"*x*x*x*图片URL为空，跳过下载")
         return None, None, None, None
     extension_mapping = {
         'image/jpeg': '.jpg',
@@ -219,21 +225,21 @@ def getImgData(url):
     try:
         r = retryGet(urlHandler(url), headers_img, (25, 30))
         r.raise_for_status()
+        bytes_io = BytesIO(r.content)
+        fileName = extension_mapping.get(r.headers.get('Content-Type'), None)
+        resultHash = calculate_sha256_hash(BytesIO(r.content))
+        contentType = r.headers.get('Content-Type')
+        if fileName is None:
+            print(f"*x*x*x*未知图片类型 Content-Type={contentType}, url={url}")
+        return bytes_io, fileName, resultHash, contentType
     except HTTPError as e:
-        print("*x*x*x*http错误,img下载失败,url=" + url + "\n" + str(e))
+        print(f"*x*x*x*http错误,img下载失败,url={url}\n{e}")
+        return None, None, None, None
     except Exception as e:
-        print("*x*x*x*网络问题，请检测VPN等环境,url=" + url + "\n" + str(e))
+        print(f"*x*x*x*网络问题，请检测VPN等环境,url={url}\n{e}")
+        return None, None, None, None
     finally:
-        if r.status_code == 200:
-            # 返回值 图片比特值 图片后缀 图片hash值 图片Content-Type
-            bytes_io = BytesIO(r.content)
-            fileName = extension_mapping.get(r.headers.get('Content-Type'), None)
-            resultHash = calculate_sha256_hash(BytesIO(r.content))
-            contentType = r.headers.get('Content-Type')
-            r.close()
-            return bytes_io, fileName, resultHash, contentType
-        else:
-            return None, None, None, None
+        r.close()
 
 
 def calculate_sha256_hash(bytes_io_object):
@@ -439,7 +445,11 @@ def downloadOneBook(url):
     epubImgDict = ImgThreadSafeDict()
 
     # 书籍基本信息获取
-    soupContent = getSoupData(url)
+    try:
+        soupContent = getSoupData(url)
+    except Exception as e:
+        print(f"*x*x*x*书籍页面请求失败,跳过 url={url} {e}")
+        return None, None, None
     if soupContent.find("h2") is None:
         print("*x*x*x*cookie无效,未登录。也有可能esjzone.cc和esjzone.me的cookie不通用[遇到重定向]")
         return None, None, None
@@ -468,24 +478,28 @@ def downloadOneBook(url):
         existBookLastChangeDate = ''
         try:
             existBookLastChangeDate = existBook.get_metadata('OPF', 'esjLastChangeDate')[0][1]['content']
-        except Exception as e:
-            pass
+        except (IndexError, KeyError, TypeError) as e:
+            print(f"*x*x*x*读取已存在epub元数据失败,将重新下载: {e}")
         if existBookLastChangeDate == bookChangeDate and existBookLastChangeDate != '' and bookChangeDate != '':
             print(f"《{bookName}》{bookAuthor} 更新日期{bookChangeDate} 已存在")
             return bookName, bookAuthor, bookChangeDate
     print("-" + bookName + "开始下载\n")
     # 封面尝试获取
-    if soupContent.find("div", {"class": "product-gallery text-center mb-3"}) is not None:
-        coverUrl = urlHandler(
-            soupContent.find("div", {"class": "product-gallery text-center mb-3"}).find("img").get("src"))
-        coverData, coverDataTypeName, _, coverDataType = getImgData(coverUrl)
-        if coverDataTypeName is not None:
-            epubCreateBook.set_cover("cover" + coverDataTypeName, coverData.getvalue())
-            coverHtml = epub.EpubHtml(uid="coverHtml", title="封面", file_name="cover.html", lang="zh")
-            coverHtml.content = f"<img src='cover{coverDataTypeName}'/>"
-            epubCreateBook.add_item(coverHtml)
-            epubCreateBook.toc.append(coverHtml)
-            epubCreateBook.spine.append(coverHtml)
+    coverGallery = soupContent.find("div", {"class": "product-gallery text-center mb-3"})
+    if coverGallery is not None:
+        coverImgTag = coverGallery.find("img")
+        if coverImgTag is None:
+            print(f"*x*x*x*封面图片标签未找到,跳过封面 url={url}")
+        else:
+            coverUrl = urlHandler(coverImgTag.get("src"))
+            coverData, coverDataTypeName, _, coverDataType = getImgData(coverUrl)
+            if coverDataTypeName is not None:
+                epubCreateBook.set_cover("cover" + coverDataTypeName, coverData.getvalue())
+                coverHtml = epub.EpubHtml(uid="coverHtml", title="封面", file_name="cover.html", lang="zh")
+                coverHtml.content = f"<img src='cover{coverDataTypeName}'/>"
+                epubCreateBook.add_item(coverHtml)
+                epubCreateBook.toc.append(coverHtml)
+                epubCreateBook.spine.append(coverHtml)
     # 简介获取
     bookDescription = epub.EpubHtml(uid="description", title="简介", file_name="description.html", lang="zh")
     if soupContent.find("div", {"class": "description"}) is not None:
@@ -503,6 +517,7 @@ def downloadOneBook(url):
     novelCharacterList = []
     chapterList = soupContent.find("div", {"id": "chapterList"})
     if chapterList is None:
+        print(f"*x*x*x*未找到章节列表,跳过 url={url}")
         return None, None, None
     depth = contentsAnalysis(chapterList.contents, novelCharacterList, 0, -1)
     # 多线程下载
@@ -536,9 +551,16 @@ def downloadOneBook(url):
     if not path.exists("./txtBooks_esjzone"):
         mkdir("./txtBooks_esjzone")
     
-    epub.write_epub(f"./epubBooks_esjzone/《{bookName}》{bookAuthor}.epub", epubCreateBook, {})
-    with open(f"./txtBooks_esjzone/《{bookName}》{bookAuthor}.txt", "w", encoding="utf-8") as txtFile:
-        txtFile.write(txtCreateBook)
+    try:
+        epub.write_epub(f"./epubBooks_esjzone/《{bookName}》{bookAuthor}.epub", epubCreateBook, {})
+    except Exception as e:
+        print(f"*x*x*x*epub写入失败: 《{bookName}》{bookAuthor} {e}")
+        return None, None, None
+    try:
+        with open(f"./txtBooks_esjzone/《{bookName}》{bookAuthor}.txt", "w", encoding="utf-8") as txtFile:
+            txtFile.write(txtCreateBook)
+    except OSError as e:
+        print(f"*x*x*x*txt写入失败: 《{bookName}》{bookAuthor} {e}")
     print(f"《{bookName}》{bookAuthor} 日期{bookChangeDate}下载完成")
     return bookName, bookAuthor, bookChangeDate
 
@@ -646,8 +668,14 @@ read_me = """# ESJZone 的简中小说EPUB全部备份
 """
 if __name__ == "__main__":
     warnings.simplefilter("ignore", MarkupResemblesLocatorWarning)
-    with open("./esj.txt", "r", encoding="utf-8") as cookieFile:
+    cookiePath = "./esj.txt"
+    if not path.exists(cookiePath):
+        print(f"*x*x*x*cookie文件不存在: {cookiePath}，请创建该文件并填入cookie")
+        sys.exit(1)
+    with open(cookiePath, "r", encoding="utf-8") as cookieFile:
         cookie = cookieFile.readline().strip()
+        if not cookie:
+            print("*x*x*x*cookie文件为空，部分书籍可能无法下载")
         headers["Cookie"] = cookie
     parseBaseURL = urlparse(base_url)
     if isDownloadAll:
@@ -660,7 +688,11 @@ if __name__ == "__main__":
         if parseBaseURL.netloc != paseBookURL.netloc or parseBaseURL.scheme != paseBookURL.scheme:
             print("请确保bookURL、base_url的协议与域名一致")
             sys.exit(1)
-    response = requests.get(base_url, headers=headers, timeout=(10, 25), allow_redirects=False)
+    try:
+        response = requests.get(base_url, headers=headers, timeout=(10, 25), allow_redirects=False)
+    except Exception as e:
+        print(f"*x*x*x*无法连接到站点 {base_url}: {e}")
+        sys.exit(3)
     if response.status_code == 301 or response.status_code == 302:
         print("请修改base_url为重定向后的url: " + response.headers['Location'])
         print("请确保bookListURL或bookURL与base_url的域名一致")
@@ -669,8 +701,16 @@ if __name__ == "__main__":
     if isDownloadAll:
         read_me += "\n" + datetime.now().strftime("%Y/%m/%d") + "\n### 本项目更新书籍列表\n"
         bookUrlList = []
-        listSoup = getSoupData(bookListURL)
-        print(converter.convert(listSoup.find("h1").text) + "下载中")
+        try:
+            listSoup = getSoupData(bookListURL)
+        except Exception as e:
+            print(f"*x*x*x*书籍列表页面请求失败: {e}")
+            sys.exit(3)
+        h1Tag = listSoup.find("h1")
+        if h1Tag is None:
+            print("*x*x*x*书籍列表页面解析失败,未找到标题")
+            sys.exit(3)
+        print(converter.convert(h1Tag.text) + "下载中")
         bookListNum = 0
         scripts = listSoup.find_all('script')
         for script in scripts:
@@ -682,10 +722,18 @@ if __name__ == "__main__":
         print("小说列表下载")
         for i in range(1, bookListNum + 1):
             bookListPageURL = bookListURL + f"{i}.html"
-            listSoup = getSoupData(bookListPageURL)
+            try:
+                listSoup = getSoupData(bookListPageURL)
+            except Exception as e:
+                print(f"*x*x*x*书籍列表第{i}页请求失败,跳过: {e}")
+                continue
             bookList = listSoup.find_all("div", {"class": "col-lg-3 col-md-4 col-sm-3 col-xs-6"})
             for b in bookList:
-                bookUrlList.append(urlHandler(b.find("a").get("href")))
+                aTag = b.find("a")
+                if aTag is None:
+                    print(f"*x*x*x*书籍列表项缺少链接,跳过")
+                    continue
+                bookUrlList.append(urlHandler(aTag.get("href")))
             printProgressBar(i, bookListNum, prefix='进度:', length=20)
         print("共" + str(len(bookUrlList)) + "本小说")
         for index, bookURL in enumerate(bookUrlList):
